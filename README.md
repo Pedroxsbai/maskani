@@ -59,6 +59,7 @@ Pour chaque fichier : tableau de bord Supabase > SQL Editor > coller le contenu 
 | Migration | Contenu |
 | --- | --- |
 | `20261103000000_create_profiles.sql` | Table `profiles` (contrat `User`), règles d'accès, création automatique du profil à l'inscription |
+| `20261108000000_create_listings.sql` | Tables `listings`, `listing_private_details` (adresse exacte, privée), `listing_photos`, bucket de stockage `listing-photos` et règles d'accès propriétaire |
 
 ### Vérifier les règles d'accès
 
@@ -80,7 +81,9 @@ app/
   index.tsx             Redirige vers /explore si connecté, sinon vers /welcome
   +not-found.tsx        Écran affiché pour une route inconnue
   (auth)/               Bienvenue, connexion, inscription (pile)
-  (tabs)/               Explorer, Favoris, Messages, Visites, Profil (onglets)
+  (tabs)/               Explorer, Mes annonces, Favoris, Messages, Visites, Profil (onglets)
+  create-listing.tsx    Création / modification d'une annonce (?id= pour modifier)
+  listing/[id].tsx      Détail public d'une annonce
 components/
   ui/                   Composants de base React Native Reusables (Button, Input, Checkbox…)
   *.tsx                 Composants MASKANI : logo, champs de formulaire, états vides…
@@ -88,6 +91,8 @@ lib/
   supabase.ts           Le seul client Supabase de l'application
   auth.ts               Inscription, connexion, déconnexion
   auth-validation.ts    Règles de validation des formulaires
+  listings.ts           Annonces : lecture, recherche, création, photos, statut, suppression
+  listing-form.ts       Formulaire d'annonce : validation, conversion, prix
   theme.ts, utils.ts    Couleurs pour la navigation, fusion de classes
 providers/
   session-provider.tsx  Session partagée : useSession()
@@ -115,6 +120,26 @@ Limites connues, prévues dans le plan :
 - Écran Profil complet (photo, modification, mode propriétaire) : Turn 04.
 - Les tables autres que `profiles` sont à créer par chaque Turn à partir des contrats de `types/`.
 - La version web n'est pas une cible : son rendu statique n'a pas été validé.
+
+## État du Turn 02 (Personne 2) — annonces du propriétaire
+
+Fait : création, modification, publication, passage en brouillon, « louée », suppression ; jusqu'à 8 photos envoyées dans `listing-photos` ; adresse exacte stockée à part et lisible par le propriétaire seulement ; propriété contrôlée par les règles RLS.
+
+Pour publier, le compte doit activer **Mode propriétaire** dans l'onglet Profil (règle d'insertion de la base).
+
+Tester :
+1. Appliquer `20261108000000_create_listings.sql` dans le SQL Editor.
+2. Compte A : Profil > Mode propriétaire activé > Mes annonces > Créer une annonce > Publier.
+3. Fermer et rouvrir l'application : l'annonce est toujours là.
+4. Compte B : l'annonce n'apparaît pas dans « Mes annonces » et ne peut pas être modifiée.
+
+## État du Turn 03 (Personne 3) — recherche et détail
+
+Fait : onglet Explorer (recherche texte, tri, résultats), filtres combinables (ville, quartier, budget, type, chambres, surface, meublé), détail d'une annonce (photos, loyer + charges, caution à part, caractéristiques). Seules les annonces publiées sont visibles ; l'adresse exacte n'est jamais lue côté public. Accessible sans compte.
+
+Tester : « Explorer sans compte » depuis l'accueil, retrouver l'annonce du Turn 02, combiner plusieurs filtres, ouvrir le détail.
+
+Limites connues : 50 premiers résultats (pagination au Turn 11), pas de carte (Turn 11), le budget filtre sur le loyer hors charges.
 
 ## Conventions
 
