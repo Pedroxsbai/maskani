@@ -1,9 +1,11 @@
-
-import { useMemo, useState } from 'react';
-import { router } from 'expo-router';
+import { useCallback, useMemo, useState } from 'react';
+import { router, useFocusEffect } from 'expo-router';
 import {
+  ActivityIndicator,
   Alert,
+  Image,
   Pressable,
+  RefreshControl,
   ScrollView,
   View,
 } from 'react-native';
@@ -20,59 +22,25 @@ import {
   CheckCircle2,
   Clock3,
   KeyRound,
+  Trash2,
+  RotateCcw,
 } from 'lucide-react-native';
 
+import { EmptyState } from '@/components/empty-state';
+import { Button } from '@/components/ui/button';
 import { Text } from '@/components/ui/text';
+import { formatPrice } from '@/lib/listing-form';
+import {
+  deleteListing,
+  fetchMyListings,
+  fetchOwnerAccess,
+  setListingStatus,
+  type OwnerListing,
+  type StoredListingStatus,
+} from '@/lib/listings';
+import { useSession } from '@/providers/session-provider';
 
-type ListingStatus = 'published' | 'draft' | 'rented';
-
-type ListingItem = {
-  id: string;
-  title: string;
-  city: string;
-  neighbourhood: string;
-  rent: number;
-  surface: number;
-  bedrooms: number;
-  bathrooms: number;
-  status: ListingStatus;
-};
-
-const initialListings: ListingItem[] = [
-  {
-    id: '1',
-    title: 'Appartement moderne',
-    city: 'Oujda',
-    neighbourhood: 'Centre-ville',
-    rent: 3500,
-    surface: 95,
-    bedrooms: 2,
-    bathrooms: 1,
-    status: 'published',
-  },
-  {
-    id: '2',
-    title: 'Villa familiale',
-    city: 'Berkane',
-    neighbourhood: 'Quartier résidentiel',
-    rent: 6500,
-    surface: 180,
-    bedrooms: 4,
-    bathrooms: 2,
-    status: 'draft',
-  },
-  {
-    id: '3',
-    title: 'Studio meublé',
-    city: 'Oujda',
-    neighbourhood: 'Hay Al Qods',
-    rent: 2200,
-    surface: 45,
-    bedrooms: 1,
-    bathrooms: 1,
-    status: 'rented',
-  },
-];
+type ListingStatus = StoredListingStatus;
 
 const filters = [
   { label: 'Toutes', value: 'all' },
@@ -81,7 +49,7 @@ const filters = [
   { label: 'Louées', value: 'rented' },
 ] as const;
 
-function StatusBadge({ status }: { status: ListingStatus }) {
+function StatusBadge({ status }: { status: string }) {
   const config = {
     published: {
       label: 'Publiée',
@@ -101,7 +69,12 @@ function StatusBadge({ status }: { status: ListingStatus }) {
       color: 'text-blue-700',
       icon: KeyRound,
     },
-  }[status];
+  }[status as ListingStatus] ?? {
+    label: status,
+    background: 'bg-gray-100',
+    color: 'text-gray-700',
+    icon: Clock3,
+  };
 
   const Icon = config.icon;
 
@@ -144,8 +117,51 @@ function StatCard({
 }
 
 export default function MyListingsScreen() {
-  const [listings, setListings] = useState(initialListings);
+  const { session } = useSession();
+  const userId = session?.user.id;
+
+  const [listings, setListings] = useState<OwnerListing[]>([]);
   const [activeFilter, setActiveFilter] = useState('all');
+  const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [ownerModeEnabled, setOwnerModeEnabled] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    if (!userId) {
+      setIsLoading(false);
+      return;
+    }
+    setError(null);
+    const [accessResult, listingsResult] = await Promise.all([
+      fetchOwnerAccess(userId),
+      fetchMyListings(userId),
+    ]);
+    if (accessResult.ok) {
+      setOwnerModeEnabled(
+        accessResult.data.ownerModeEnabled && accessResult.data.accountActive,
+      );
+    }
+    if (listingsResult.ok) {
+      setListings(listingsResult.data);
+    } else {
+      setError(listingsResult.message);
+    }
+    setIsLoading(false);
+  }, [userId]);
+
+  useFocusEffect(
+    useCallback(() => {
+      load();
+    }, [load]),
+  );
+
+  async function refresh() {
+    setIsRefreshing(true);
+    await load();
+    setIsRefreshing(false);
+  }
 
   const filteredListings = useMemo(() => {
     if (activeFilter === 'all') {
@@ -169,39 +185,104 @@ export default function MyListingsScreen() {
     (listing) => listing.status === 'rented',
   ).length;
 
-  const toggleVisibility = (id: string) => {
+  async function changeStatus(listing: OwnerListing, status: ListingStatus) {
+    setBusyId(listing.id);
+    const result = await setListingStatus(listing.id, status);
+    setBusyId(null);
+    if (!result.ok) {
+      Alert.alert('Action impossible', result.message);
+      return;
+    }
     setListings((current) =>
-      current.map((listing) => {
-        if (listing.id !== id) {
-          return listing;
-        }
+      current.map((item) =>
+        item.id === listing.id ? { ...item, status } : item,
+      ),
+    );
+  }
 
-        if (listing.status === 'published') {
-          return { ...listing, status: 'draft' };
-        }
-
-        if (listing.status === 'draft') {
-          return { ...listing, status: 'published' };
-        }
-
-        return listing;
-      }),
+  const toggleVisibility = (listing: OwnerListing) => {
+    changeStatus(
+      listing,
+      listing.status === 'published' ? 'draft' : 'published',
     );
   };
 
-  const handleEdit = () => {
+  const toggleRented = (listing: OwnerListing) => {
+    if (listing.status === 'rented') {
+      changeStatus(listing, 'published');
+      return;
+    }
     Alert.alert(
-      'Modifier une annonce',
-      'La modification sera disponible dans une prochaine étape.',
+      'Marquer comme louée',
+      `« ${listing.title} » ne sera plus visible dans la recherche.`,
+      [
+        { text: 'Annuler', style: 'cancel' },
+        { text: 'Confirmer', onPress: () => changeStatus(listing, 'rented') },
+      ],
     );
   };
+
+  const handleEdit = (listing: OwnerListing) => {
+    router.push({ pathname: '/create-listing', params: { id: listing.id } });
+  };
+
+  const handleDelete = (listing: OwnerListing) => {
+    Alert.alert(
+      "Supprimer l'annonce",
+      `« ${listing.title} » et ses photos seront supprimées définitivement.`,
+      [
+        { text: 'Annuler', style: 'cancel' },
+        {
+          text: 'Supprimer',
+          style: 'destructive',
+          onPress: async () => {
+            setBusyId(listing.id);
+            const result = await deleteListing(listing);
+            setBusyId(null);
+            if (!result.ok) {
+              Alert.alert('Suppression impossible', result.message);
+              return;
+            }
+            setListings((current) =>
+              current.filter((item) => item.id !== listing.id),
+            );
+          },
+        },
+      ],
+    );
+  };
+
+  if (!userId) {
+    return (
+      <EmptyState
+        icon={Home}
+        title="Vos annonces"
+        description="Connectez-vous pour publier et gérer vos logements."
+      >
+        <Button onPress={() => router.push('/sign-in')}>
+          <Text>Se connecter</Text>
+        </Button>
+      </EmptyState>
+    );
+  }
+
+  if (isLoading) {
+    return (
+      <View className="flex-1 items-center justify-center bg-gray-50">
+        <ActivityIndicator color="#168F75" />
+      </View>
+    );
+  }
 
   return (
     <View className="flex-1 bg-gray-50">
       <ScrollView
         className="flex-1"
-        contentContainerStyle={{ padding: 20, paddingBottom: 35 }}
+        contentContainerStyle={{ padding: 20, paddingTop: 56, paddingBottom: 35 }}
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl refreshing={isRefreshing} onRefresh={refresh} />
+        }
       >
         {/* Header */}
         <View className="mb-6">
@@ -235,10 +316,41 @@ export default function MyListingsScreen() {
           />
         </View>
 
+        {error && (
+          <View className="mb-6 rounded-2xl border border-red-100 bg-red-50 p-4">
+            <Text className="text-sm text-red-700">{error}</Text>
+            <Pressable onPress={refresh} className="mt-2 self-start">
+              <Text className="text-sm font-semibold text-red-700 underline">
+                Réessayer
+              </Text>
+            </Pressable>
+          </View>
+        )}
+
+        {!ownerModeEnabled && (
+          <View className="mb-6 rounded-2xl border border-amber-100 bg-amber-50 p-4">
+            <Text className="text-sm text-amber-800">
+              Activez le mode propriétaire dans votre profil pour publier une
+              annonce.
+            </Text>
+            <Pressable
+              onPress={() => router.push('/profile')}
+              className="mt-2 self-start"
+            >
+              <Text className="text-sm font-semibold text-amber-800 underline">
+                Aller au profil
+              </Text>
+            </Pressable>
+          </View>
+        )}
+
         {/* Create listing */}
         <Pressable
+          disabled={!ownerModeEnabled}
           onPress={() => router.push('/create-listing')}
-          className="mb-6 flex-row items-center justify-center gap-2 rounded-2xl bg-primary py-4 active:opacity-80"
+          className={`mb-6 flex-row items-center justify-center gap-2 rounded-2xl bg-primary py-4 active:opacity-80 ${
+            ownerModeEnabled ? '' : 'opacity-50'
+          }`}
         >
           <Plus size={21} color="#FFFFFF" />
 
@@ -294,7 +406,9 @@ export default function MyListingsScreen() {
             </Text>
 
             <Text className="mt-1 text-center text-sm text-gray-500">
-              Aucune propriété ne correspond à ce filtre.
+              {listings.length === 0
+                ? 'Créez votre première annonce pour la voir ici.'
+                : 'Aucune propriété ne correspond à ce filtre.'}
             </Text>
           </View>
         ) : (
@@ -304,14 +418,21 @@ export default function MyListingsScreen() {
                 key={listing.id}
                 className="overflow-hidden rounded-2xl border border-gray-100 bg-white"
               >
-                {/* Image placeholder */}
-                <View className="h-36 items-center justify-center bg-green-50">
-                  <Home size={48} color="#168F75" />
+                {listing.photoUrls[0] ? (
+                  <Image
+                    source={{ uri: listing.photoUrls[0] }}
+                    className="h-36 w-full bg-green-50"
+                    resizeMode="cover"
+                  />
+                ) : (
+                  <View className="h-36 items-center justify-center bg-green-50">
+                    <Home size={48} color="#168F75" />
 
-                  <Text className="mt-2 text-xs text-gray-500">
-                    Photo du logement
-                  </Text>
-                </View>
+                    <Text className="mt-2 text-xs text-gray-500">
+                      Photo du logement
+                    </Text>
+                  </View>
+                )}
 
                 {/* Details */}
                 <View className="p-4">
@@ -334,7 +455,7 @@ export default function MyListingsScreen() {
                   </View>
 
                   <Text className="mb-3 text-xl font-bold text-primary">
-                    {listing.rent.toLocaleString('fr-FR')} DH
+                    {formatPrice(listing.monthlyRent)}
                     <Text className="text-xs font-normal text-gray-500">
                       {' '} / mois
                     </Text>
@@ -344,7 +465,7 @@ export default function MyListingsScreen() {
                     <View className="flex-row items-center gap-1">
                       <Maximize size={15} color="#6B7280" />
                       <Text className="text-xs text-gray-600">
-                        {listing.surface} m²
+                        {listing.surfaceArea} m²
                       </Text>
                     </View>
 
@@ -363,37 +484,75 @@ export default function MyListingsScreen() {
                     </View>
                   </View>
 
-                  <View className="flex-row gap-2">
-                    <Pressable
-                      onPress={handleEdit}
-                      className="flex-1 flex-row items-center justify-center gap-2 rounded-xl border border-gray-200 py-3 active:bg-gray-50"
-                    >
-                      <Pencil size={15} color="#374151" />
+                  {busyId === listing.id ? (
+                    <View className="items-center py-3">
+                      <ActivityIndicator color="#168F75" />
+                    </View>
+                  ) : (
+                    <View className="gap-2">
+                      <View className="flex-row gap-2">
+                        <Pressable
+                          onPress={() => handleEdit(listing)}
+                          className="flex-1 flex-row items-center justify-center gap-2 rounded-xl border border-gray-200 py-3 active:bg-gray-50"
+                        >
+                          <Pencil size={15} color="#374151" />
 
-                      <Text className="text-sm font-semibold text-gray-700">
-                        Modifier
-                      </Text>
-                    </Pressable>
+                          <Text className="text-sm font-semibold text-gray-700">
+                            Modifier
+                          </Text>
+                        </Pressable>
 
-                    {listing.status !== 'rented' && (
-                      <Pressable
-                        onPress={() => toggleVisibility(listing.id)}
-                        className="flex-1 flex-row items-center justify-center gap-2 rounded-xl bg-green-50 py-3 active:opacity-70"
-                      >
-                        {listing.status === 'published' ? (
-                          <EyeOff size={15} color="#168F75" />
-                        ) : (
-                          <Eye size={15} color="#168F75" />
+                        {listing.status !== 'rented' && (
+                          <Pressable
+                            onPress={() => toggleVisibility(listing)}
+                            className="flex-1 flex-row items-center justify-center gap-2 rounded-xl bg-green-50 py-3 active:opacity-70"
+                          >
+                            {listing.status === 'published' ? (
+                              <EyeOff size={15} color="#168F75" />
+                            ) : (
+                              <Eye size={15} color="#168F75" />
+                            )}
+
+                            <Text className="text-sm font-semibold text-primary">
+                              {listing.status === 'published'
+                                ? 'Masquer'
+                                : 'Publier'}
+                            </Text>
+                          </Pressable>
+                        )}
+                      </View>
+
+                      <View className="flex-row gap-2">
+                        {listing.status !== 'draft' && (
+                          <Pressable
+                            onPress={() => toggleRented(listing)}
+                            className="flex-1 flex-row items-center justify-center gap-2 rounded-xl bg-blue-50 py-3 active:opacity-70"
+                          >
+                            {listing.status === 'rented' ? (
+                              <RotateCcw size={15} color="#1D4ED8" />
+                            ) : (
+                              <KeyRound size={15} color="#1D4ED8" />
+                            )}
+                            <Text className="text-sm font-semibold text-blue-700">
+                              {listing.status === 'rented'
+                                ? 'Remettre en location'
+                                : 'Marquer louée'}
+                            </Text>
+                          </Pressable>
                         )}
 
-                        <Text className="text-sm font-semibold text-primary">
-                          {listing.status === 'published'
-                            ? 'Masquer'
-                            : 'Publier'}
-                        </Text>
-                      </Pressable>
-                    )}
-                  </View>
+                        <Pressable
+                          onPress={() => handleDelete(listing)}
+                          className="flex-1 flex-row items-center justify-center gap-2 rounded-xl bg-red-50 py-3 active:opacity-70"
+                        >
+                          <Trash2 size={15} color="#DC2626" />
+                          <Text className="text-sm font-semibold text-red-600">
+                            Supprimer
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  )}
                 </View>
               </View>
             ))}

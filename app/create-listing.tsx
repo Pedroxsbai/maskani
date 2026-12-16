@@ -1,6 +1,7 @@
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Image,
   Pressable,
@@ -8,55 +9,46 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
 import {
   ArrowLeft,
   Camera,
   Check,
+  FileText,
   Home,
   ImagePlus,
   MapPin,
   Trash2,
 } from 'lucide-react-native';
 
+import { EmptyState } from '@/components/empty-state';
+import { Button } from '@/components/ui/button';
 import { Text } from '@/components/ui/text';
+import {
+  EMPTY_LISTING_FORM,
+  listingToForm,
+  validateListingForm,
+  type ListingFormValues,
+} from '@/lib/listing-form';
+import {
+  MAX_PHOTOS,
+  fetchListing,
+  fetchPrivateAddress,
+  saveListing,
+  type PhotoInput,
+} from '@/lib/listings';
+import { useSession } from '@/providers/session-provider';
 
-type PropertyType = 'apartment' | 'house' | 'studio';
+type FormData = ListingFormValues;
 
-type FormData = {
-  title: string;
-  description: string;
-  propertyType: PropertyType;
-  city: string;
-  neighbourhood: string;
-  exactAddress: string;
-  monthlyRent: string;
-  monthlyCharges: string;
-  deposit: string;
-  surfaceArea: string;
-  bedrooms: string;
-  bathrooms: string;
-  floor: string;
-  isFurnished: boolean;
-};
+function photoKey(photo: PhotoInput) {
+  return photo.kind === 'existing' ? photo.path : photo.uri;
+}
 
-const INITIAL_FORM: FormData = {
-  title: '',
-  description: '',
-  propertyType: 'apartment',
-  city: '',
-  neighbourhood: '',
-  exactAddress: '',
-  monthlyRent: '',
-  monthlyCharges: '0',
-  deposit: '0',
-  surfaceArea: '',
-  bedrooms: '1',
-  bathrooms: '1',
-  floor: '',
-  isFurnished: false,
-};
+function photoUri(photo: PhotoInput) {
+  return photo.kind === 'existing' ? photo.url : photo.uri;
+}
 
 function FormField({
   label,
@@ -96,8 +88,63 @@ function FormField({
 }
 
 export default function CreateListingScreen() {
-  const [form, setForm] = useState<FormData>(INITIAL_FORM);
-  const [photos, setPhotos] = useState<string[]>([]);
+  const { id: editId } = useLocalSearchParams<{ id?: string }>();
+  const isEditing = typeof editId === 'string' && editId.length > 0;
+  const { session } = useSession();
+  const userId = session?.user.id;
+
+  const [form, setForm] = useState<FormData>(EMPTY_LISTING_FORM);
+  const [photos, setPhotos] = useState<PhotoInput[]>([]);
+  const [previousPhotoPaths, setPreviousPhotoPaths] = useState<string[]>([]);
+  const [isLoading, setIsLoading] = useState(isEditing);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [savingAs, setSavingAs] = useState<'draft' | 'published' | null>(null);
+
+  useEffect(() => {
+    if (!isEditing || !userId) {
+      return;
+    }
+    let cancelled = false;
+
+    (async () => {
+      setIsLoading(true);
+      setLoadError(null);
+      const [listingResult, addressResult] = await Promise.all([
+        fetchListing(editId),
+        fetchPrivateAddress(editId),
+      ]);
+      if (cancelled) {
+        return;
+      }
+      if (!listingResult.ok || !addressResult.ok) {
+        setLoadError(
+          !listingResult.ok
+            ? listingResult.message
+            : !addressResult.ok
+              ? addressResult.message
+              : null,
+        );
+      } else if (!listingResult.data || listingResult.data.ownerId !== userId) {
+        setLoadError("Cette annonce n'existe pas ou ne vous appartient pas.");
+      } else {
+        const listing = listingResult.data;
+        setForm(listingToForm(listing, addressResult.data));
+        setPhotos(
+          listing.photos.map((photo) => ({
+            kind: 'existing' as const,
+            path: photo.path,
+            url: photo.url,
+          })),
+        );
+        setPreviousPhotoPaths(listing.photos.map((photo) => photo.path));
+      }
+      setIsLoading(false);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [editId, isEditing, userId]);
 
   function updateField<K extends keyof FormData>(
     key: K,
@@ -110,8 +157,11 @@ export default function CreateListingScreen() {
   }
 
   async function selectPhotos() {
-    if (photos.length >= 8) {
-      Alert.alert('Limite atteinte', 'Vous pouvez ajouter 8 photos maximum.');
+    if (photos.length >= MAX_PHOTOS) {
+      Alert.alert(
+        'Limite atteinte',
+        `Vous pouvez ajouter ${MAX_PHOTOS} photos maximum.`,
+      );
       return;
     }
 
@@ -129,60 +179,98 @@ export default function CreateListingScreen() {
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ['images'],
       allowsMultipleSelection: true,
-      selectionLimit: 8 - photos.length,
-      quality: 0.8,
+      selectionLimit: MAX_PHOTOS - photos.length,
+      quality: 0.7,
     });
 
     if (!result.canceled) {
-      const selectedUris = result.assets.map((asset) => asset.uri);
+      const selected: PhotoInput[] = result.assets.map((asset) => ({
+        kind: 'new',
+        uri: asset.uri,
+        mimeType: asset.mimeType,
+      }));
 
       setPhotos((previous) =>
-        [...previous, ...selectedUris].slice(0, 8),
+        [...previous, ...selected].slice(0, MAX_PHOTOS),
       );
     }
   }
 
-  function removePhoto(uri: string) {
-    setPhotos((previous) => previous.filter((photo) => photo !== uri));
+  function removePhoto(key: string) {
+    setPhotos((previous) =>
+      previous.filter((photo) => photoKey(photo) !== key),
+    );
   }
 
-  function validateForm() {
-    if (!form.title.trim()) {
-      Alert.alert('Champ obligatoire', 'Veuillez saisir le titre.');
+  async function submit(status: 'draft' | 'published') {
+    if (!userId || savingAs) {
       return;
     }
 
-    if (!form.description.trim()) {
-      Alert.alert('Champ obligatoire', 'Veuillez saisir la description.');
+    const validation = validateListingForm(form, photos.length, MAX_PHOTOS);
+    if (!validation.ok) {
+      Alert.alert(validation.title, validation.message);
       return;
     }
 
-    if (!form.city.trim() || !form.neighbourhood.trim()) {
-      Alert.alert('Localisation', 'Veuillez saisir la ville et le quartier.');
-      return;
-    }
+    setSavingAs(status);
+    const result = await saveListing({
+      ownerId: userId,
+      listingId: isEditing ? editId : undefined,
+      values: validation.values,
+      photos,
+      previousPhotoPaths,
+      status,
+    });
+    setSavingAs(null);
 
-    const rent = Number(form.monthlyRent);
-    const surface = Number(form.surfaceArea);
-
-    if (!Number.isFinite(rent) || rent <= 0) {
-      Alert.alert('Loyer invalide', 'Saisissez un loyer mensuel valide.');
-      return;
-    }
-
-    if (!Number.isFinite(surface) || surface <= 0) {
-      Alert.alert('Surface invalide', 'Saisissez une surface valide.');
-      return;
-    }
-
-    if (photos.length === 0) {
-      Alert.alert('Photos obligatoires', 'Ajoutez au moins une photo.');
+    if (!result.ok) {
+      Alert.alert('Enregistrement impossible', result.message);
       return;
     }
 
     Alert.alert(
-      'Formulaire valide',
-      'Les informations sont correctement saisies. La sauvegarde sera connectée après la validation du Backend de l’équipe.',
+      status === 'published' ? 'Annonce publiée' : 'Brouillon enregistré',
+      status === 'published'
+        ? 'Votre annonce est maintenant visible dans la recherche.'
+        : 'Votre annonce est enregistrée. Vous pourrez la publier plus tard.',
+    );
+    router.back();
+  }
+
+  if (!userId) {
+    return (
+      <EmptyState
+        icon={Home}
+        title="Connexion requise"
+        description="Connectez-vous pour publier et gérer vos annonces."
+      >
+        <Button onPress={() => router.replace('/sign-in')}>
+          <Text>Se connecter</Text>
+        </Button>
+      </EmptyState>
+    );
+  }
+
+  if (isLoading) {
+    return (
+      <View className="flex-1 items-center justify-center bg-background">
+        <ActivityIndicator color="#168F75" />
+      </View>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <EmptyState
+        icon={Home}
+        title="Annonce indisponible"
+        description={loadError}
+      >
+        <Button variant="secondary" onPress={() => router.back()}>
+          <Text>Retour</Text>
+        </Button>
+      </EmptyState>
     );
   }
 
@@ -198,7 +286,7 @@ export default function CreateListingScreen() {
 
         <View className="flex-1">
           <Text className="text-xl font-bold text-foreground">
-            Nouvelle annonce
+            {isEditing ? "Modifier l'annonce" : 'Nouvelle annonce'}
           </Text>
           <Text className="text-xs text-muted-foreground">
             Présentez votre bien immobilier
@@ -217,7 +305,7 @@ export default function CreateListingScreen() {
           </Text>
 
           <Text className="mb-3 text-sm text-muted-foreground">
-            Ajoutez jusqu’à 8 photos de bonne qualité.
+            Ajoutez jusqu’à {MAX_PHOTOS} photos de bonne qualité. La première sert de couverture.
           </Text>
 
           <Pressable
@@ -229,21 +317,21 @@ export default function CreateListingScreen() {
               Ajouter des photos
             </Text>
             <Text className="mt-1 text-xs text-muted-foreground">
-              {photos.length}/8 photos sélectionnées
+              {photos.length}/{MAX_PHOTOS} photos sélectionnées
             </Text>
           </Pressable>
 
           {photos.length > 0 && (
             <View className="mt-3 flex-row flex-wrap gap-3">
-              {photos.map((uri) => (
-                <View key={uri} className="relative">
+              {photos.map((photo) => (
+                <View key={photoKey(photo)} className="relative">
                   <Image
-                    source={{ uri }}
+                    source={{ uri: photoUri(photo) }}
                     className="h-24 w-24 rounded-xl"
                   />
 
                   <Pressable
-                    onPress={() => removePhoto(uri)}
+                    onPress={() => removePhoto(photoKey(photo))}
                     className="absolute right-1 top-1 rounded-full bg-white p-1"
                   >
                     <Trash2 size={15} color="#DC2626" />
@@ -336,6 +424,11 @@ export default function CreateListingScreen() {
             onChangeText={(value) => updateField('exactAddress', value)}
             placeholder="Adresse du logement"
           />
+
+          <Text className="-mt-2 text-xs text-muted-foreground">
+            L'adresse exacte reste privée : seuls la ville et le quartier
+            sont visibles dans la recherche.
+          </Text>
         </View>
 
         {/* Price */}
@@ -435,12 +528,38 @@ export default function CreateListingScreen() {
         </View>
 
         <Pressable
-          onPress={validateForm}
-          className="flex-row items-center justify-center gap-2 rounded-xl bg-primary py-4"
+          onPress={() => submit('published')}
+          disabled={savingAs !== null}
+          className={`flex-row items-center justify-center gap-2 rounded-xl bg-primary py-4 ${
+            savingAs ? 'opacity-60' : ''
+          }`}
         >
-          <Check size={20} color="#FFFFFF" />
+          {savingAs === 'published' ? (
+            <ActivityIndicator color="#FFFFFF" />
+          ) : (
+            <Check size={20} color="#FFFFFF" />
+          )}
           <Text className="font-bold text-white">
-            Valider les informations
+            {savingAs === 'published' ? 'Publication…' : 'Publier'}
+          </Text>
+        </Pressable>
+
+        <Pressable
+          onPress={() => submit('draft')}
+          disabled={savingAs !== null}
+          className={`mt-3 flex-row items-center justify-center gap-2 rounded-xl border border-border bg-card py-4 ${
+            savingAs ? 'opacity-60' : ''
+          }`}
+        >
+          {savingAs === 'draft' ? (
+            <ActivityIndicator color="#168F75" />
+          ) : (
+            <FileText size={20} color="#168F75" />
+          )}
+          <Text className="font-bold text-primary">
+            {savingAs === 'draft'
+              ? 'Enregistrement…'
+              : 'Enregistrer en brouillon'}
           </Text>
         </Pressable>
 
