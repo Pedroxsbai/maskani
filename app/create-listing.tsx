@@ -4,6 +4,8 @@ import {
   ActivityIndicator,
   Alert,
   Image,
+  KeyboardAvoidingView,
+  Platform,
   Pressable,
   ScrollView,
   TextInput,
@@ -22,11 +24,18 @@ import {
   Trash2,
 } from 'lucide-react-native';
 
+import { ChoiceChips } from '@/components/choice-chips';
 import { EmptyState } from '@/components/empty-state';
+import { LocationPicker } from '@/components/location-picker';
 import { Button } from '@/components/ui/button';
 import { Text } from '@/components/ui/text';
+import { useThemeColors } from '@/hooks/use-theme-colors';
 import {
+  AMENITY_LABELS,
   EMPTY_LISTING_FORM,
+  PROPERTY_TYPE_LABELS,
+  todayIso,
+  upcomingMonthStarts,
   listingToForm,
   validateListingForm,
   type ListingFormValues,
@@ -34,11 +43,12 @@ import {
 import {
   MAX_PHOTOS,
   fetchListing,
-  fetchPrivateAddress,
+  fetchPrivateDetails,
   saveListing,
   type PhotoInput,
 } from '@/lib/listings';
 import { useSession } from '@/providers/session-provider';
+import type { Amenity, PropertyType } from '@/types/listing';
 
 type FormData = ListingFormValues;
 
@@ -92,6 +102,8 @@ export default function CreateListingScreen() {
   const isEditing = typeof editId === 'string' && editId.length > 0;
   const { session } = useSession();
   const userId = session?.user.id;
+  const colors = useThemeColors();
+  const monthStarts = upcomingMonthStarts(6);
 
   const [form, setForm] = useState<FormData>(EMPTY_LISTING_FORM);
   const [photos, setPhotos] = useState<PhotoInput[]>([]);
@@ -111,7 +123,7 @@ export default function CreateListingScreen() {
       setLoadError(null);
       const [listingResult, addressResult] = await Promise.all([
         fetchListing(editId),
-        fetchPrivateAddress(editId),
+        fetchPrivateDetails(editId),
       ]);
       if (cancelled) {
         return;
@@ -128,7 +140,7 @@ export default function CreateListingScreen() {
         setLoadError("Cette annonce n'existe pas ou ne vous appartient pas.");
       } else {
         const listing = listingResult.data;
-        setForm(listingToForm(listing, addressResult.data));
+        setForm(listingToForm(listing, addressResult.data.exactAddress, addressResult.data.location));
         setPhotos(
           listing.photos.map((photo) => ({
             kind: 'existing' as const,
@@ -281,7 +293,7 @@ export default function CreateListingScreen() {
           onPress={() => router.back()}
           className="mr-3 rounded-full bg-secondary p-2"
         >
-          <ArrowLeft size={21} color="#173047" />
+          <ArrowLeft size={21} color={colors.foreground} />
         </Pressable>
 
         <View className="flex-1">
@@ -294,7 +306,12 @@ export default function CreateListingScreen() {
         </View>
       </View>
 
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        className="flex-1"
+      >
       <ScrollView
+        keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
         contentContainerStyle={{ padding: 20, paddingBottom: 45 }}
       >
@@ -367,34 +384,15 @@ export default function CreateListingScreen() {
             Type de logement *
           </Text>
 
-          <View className="mb-4 flex-row gap-2">
-            {([
-              { value: 'apartment', label: 'Appartement' },
-              { value: 'house', label: 'Maison' },
-              { value: 'studio', label: 'Studio' },
-            ] as const).map((item) => {
-              const selected = form.propertyType === item.value;
-
-              return (
-                <Pressable
-                  key={item.value}
-                  onPress={() => updateField('propertyType', item.value)}
-                  className={`flex-1 items-center rounded-xl border px-2 py-3 ${
-                    selected
-                      ? 'border-primary bg-secondary'
-                      : 'border-border bg-card'
-                  }`}
-                >
-                  <Text
-                    className={`text-xs font-semibold ${
-                      selected ? 'text-primary' : 'text-muted-foreground'
-                    }`}
-                  >
-                    {item.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
+          <View className="mb-4">
+            <ChoiceChips<PropertyType>
+              value={form.propertyType}
+              onChange={(value) => updateField('propertyType', value)}
+              options={(Object.keys(PROPERTY_TYPE_LABELS) as PropertyType[]).map((type) => ({
+                label: PROPERTY_TYPE_LABELS[type],
+                value: type,
+              }))}
+            />
           </View>
         </View>
 
@@ -429,6 +427,17 @@ export default function CreateListingScreen() {
             L'adresse exacte reste privée : seuls la ville et le quartier
             sont visibles dans la recherche.
           </Text>
+
+          <Text className="mb-2 mt-5 font-semibold text-foreground">
+            Position sur la carte
+          </Text>
+          <LocationPicker
+            value={form.location}
+            onChange={(value) => updateField('location', value)}
+            city={form.city}
+            neighbourhood={form.neighbourhood}
+            address={form.exactAddress}
+          />
         </View>
 
         {/* Price */}
@@ -459,6 +468,85 @@ export default function CreateListingScreen() {
             onChangeText={(value) => updateField('deposit', value)}
             placeholder="0"
             keyboardType="decimal-pad"
+          />
+
+          <FormField
+            label="Frais d'agence (DH)"
+            value={form.agencyFee}
+            onChangeText={(value) => updateField('agencyFee', value)}
+            placeholder="Laisser vide si non précisé · 0 si aucun"
+            keyboardType="decimal-pad"
+          />
+
+          <Text className="mb-2 font-semibold text-foreground">
+            Charges comprises dans le loyer
+          </Text>
+          <ChoiceChips<boolean | null>
+            value={form.chargesIncluded}
+            onChange={(value) => updateField('chargesIncluded', value)}
+            options={[
+              { label: 'Non précisé', value: null },
+              { label: 'Oui', value: true },
+              { label: 'Non', value: false },
+            ]}
+          />
+        </View>
+
+        {/* Availability */}
+        <View className="mb-6">
+          <Text className="mb-4 text-lg font-bold text-foreground">
+            Disponibilité et durée
+          </Text>
+
+          <Text className="mb-2 font-semibold text-foreground">
+            Disponible à partir de
+          </Text>
+          <View className="mb-4">
+            <ChoiceChips<string>
+              value={
+                form.availableFrom !== '' && form.availableFrom <= todayIso()
+                  ? 'now'
+                  : form.availableFrom
+              }
+              onChange={(value) =>
+                updateField('availableFrom', value === 'now' ? todayIso() : value)
+              }
+              options={[
+                { label: 'Non précisé', value: '' },
+                { label: 'Immédiatement', value: 'now' },
+                ...monthStarts.map((month) => ({ label: month.label, value: month.iso })),
+              ]}
+            />
+          </View>
+
+          <FormField
+            label="Durée minimale de location (mois)"
+            value={form.minLeaseMonths}
+            onChangeText={(value) => updateField('minLeaseMonths', value)}
+            placeholder="Ex : 6 · laisser vide si aucune"
+            keyboardType="numeric"
+          />
+        </View>
+
+        {/* Amenities */}
+        <View className="mb-6">
+          <Text className="mb-4 text-lg font-bold text-foreground">
+            Équipements
+          </Text>
+          <ChoiceChips<Amenity>
+            value={form.amenities}
+            onChange={(amenity) =>
+              updateField(
+                'amenities',
+                form.amenities.includes(amenity)
+                  ? form.amenities.filter((item) => item !== amenity)
+                  : [...form.amenities, amenity],
+              )
+            }
+            options={(Object.keys(AMENITY_LABELS) as Amenity[]).map((amenity) => ({
+              label: AMENITY_LABELS[amenity],
+              value: amenity,
+            }))}
           />
         </View>
 
@@ -567,6 +655,7 @@ export default function CreateListingScreen() {
           * Champs obligatoires
         </Text>
       </ScrollView>
+      </KeyboardAvoidingView>
     </View>
   );
 }

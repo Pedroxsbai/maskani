@@ -1,15 +1,23 @@
 import { EmptyState } from '@/components/empty-state';
+import { FavouriteButton } from '@/components/favourite-button';
+import { MoveInCostSummary } from '@/components/move-in-cost-summary';
+import { VisitRequestSheet } from '@/components/visits/visit-request-sheet';
 import { Button } from '@/components/ui/button';
 import { Text } from '@/components/ui/text';
-import { PROPERTY_TYPE_LABELS, formatPrice } from '@/lib/listing-form';
+import { AMENITY_LABELS, PROPERTY_TYPE_LABELS, formatAvailability, formatPrice } from '@/lib/listing-form';
 import { fetchListing, type OwnerListing } from '@/lib/listings';
+import { contactMessageFor } from '@/lib/messages';
 import { useSession } from '@/providers/session-provider';
 import { router, useLocalSearchParams } from 'expo-router';
 import {
   ArrowLeft,
+  CalendarPlus,
+  MessageCircle,
   Bath,
   BedDouble,
   Building2,
+  CalendarDays,
+  Clock3,
   Home,
   MapPin,
   Maximize,
@@ -63,6 +71,7 @@ export default function ListingDetailScreen() {
   const [isLoading, setIsLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
   const [photoIndex, setPhotoIndex] = React.useState(0);
+  const [isVisitSheetOpen, setIsVisitSheetOpen] = React.useState(false);
 
   const load = React.useCallback(async () => {
     setIsLoading(true);
@@ -145,6 +154,12 @@ export default function ListingDetailScreen() {
             <ArrowLeft size={21} color="#173047" />
           </Pressable>
 
+          {listing.status === 'published' && !isOwner && (
+            <View className="absolute right-4 top-12">
+              <FavouriteButton listingId={listing.id} size={22} />
+            </View>
+          )}
+
           {listing.photoUrls.length > 1 && (
             <View className="absolute bottom-3 right-4 rounded-full bg-black/60 px-3 py-1">
               <Text className="text-xs font-semibold text-white">
@@ -188,6 +203,33 @@ export default function ListingDetailScreen() {
             </Text>
           </View>
 
+          {!isOwner && listing.status === 'published' && (
+            <Button
+              size="lg"
+              onPress={() =>
+                session
+                  ? router.push({
+                      pathname: '/conversation/[id]',
+                      // "new": the chat reopens the existing conversation if there is one,
+                      // otherwise it waits for the first message. Nothing is sent automatically.
+                      params: { id: 'new', listingId: listing.id, prefill: contactMessageFor(listing.propertyType) },
+                    })
+                  : router.push('/sign-in')
+              }>
+              <MessageCircle size={18} color="#FFFFFF" />
+              <Text>Contacter le propriétaire</Text>
+            </Button>
+          )}
+
+          {!isOwner && listing.status === 'published' && (
+            <Button size="lg" variant="outline" onPress={() => (session ? setIsVisitSheetOpen(true) : router.push('/sign-in'))}>
+              <CalendarPlus size={18} color="#129171" />
+              <Text>Demander une visite</Text>
+            </Button>
+          )}
+
+          <MoveInCostSummary listing={listing} />
+
           <View className="gap-3">
             <Text className="text-lg font-bold text-foreground">Caractéristiques</Text>
             <View className="flex-row flex-wrap gap-3">
@@ -201,6 +243,12 @@ export default function ListingDetailScreen() {
                 label={`${listing.bathrooms} ${listing.bathrooms > 1 ? 'salles de bain' : 'salle de bain'}`}
               />
               <Feature icon={Sofa} label={listing.isFurnished ? 'Meublé' : 'Non meublé'} />
+              {formatAvailability(listing.availableFrom) && (
+                <Feature icon={CalendarDays} label={formatAvailability(listing.availableFrom) ?? ''} />
+              )}
+              {listing.minLeaseMonths != null && (
+                <Feature icon={Clock3} label={`Bail de ${listing.minLeaseMonths} mois minimum`} />
+              )}
               {listing.floor != null && (
                 <Feature
                   icon={Building2}
@@ -209,6 +257,19 @@ export default function ListingDetailScreen() {
               )}
             </View>
           </View>
+
+          {listing.amenities.length > 0 && (
+            <View className="gap-3">
+              <Text className="text-lg font-bold text-foreground">Équipements</Text>
+              <View className="flex-row flex-wrap gap-2">
+                {listing.amenities.map((amenity) => (
+                  <View key={amenity} className="rounded-full border border-border bg-card px-3 py-1.5">
+                    <Text className="text-sm text-foreground">{AMENITY_LABELS[amenity]}</Text>
+                  </View>
+                ))}
+              </View>
+            </View>
+          )}
 
           <View className="gap-2">
             <Text className="text-lg font-bold text-foreground">Description</Text>
@@ -228,6 +289,21 @@ export default function ListingDetailScreen() {
           )}
         </View>
       </ScrollView>
+
+      {!isOwner && listing.status === 'published' && (
+        <VisitRequestSheet
+          visible={isVisitSheetOpen}
+          onClose={() => setIsVisitSheetOpen(false)}
+          listing={{
+            id: listing.id,
+            title: listing.title,
+            city: listing.city,
+            neighbourhood: listing.neighbourhood,
+            monthlyRent: listing.monthlyRent,
+            photoUrl: listing.photoUrls[0] ?? null,
+          }}
+        />
+      )}
     </View>
   );
 }

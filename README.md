@@ -60,6 +60,9 @@ Pour chaque fichier : tableau de bord Supabase > SQL Editor > coller le contenu 
 | --- | --- |
 | `20261103000000_create_profiles.sql` | Table `profiles` (contrat `User`), règles d'accès, création automatique du profil à l'inscription |
 | `20261108000000_create_listings.sql` | Tables `listings`, `listing_private_details` (adresse exacte, privée), `listing_photos`, bucket de stockage `listing-photos` et règles d'accès propriétaire |
+| `20261217000000_search_map_location.sql` | Position exacte privée + position approximative publique (calculée par la base), nouveaux types (villa, chambre, colocation), disponibilité, durée minimale, frais d'agence, charges comprises, équipements, table `favourites`, index de recherche |
+| `20261218000000_messaging.sql` | Messagerie : tables `conversations` (une par annonce et locataire), `messages`, `conversation_user_state` (archivage, épinglage, non lu, suppression de ma liste, propres à chaque utilisateur), fonctions sécurisées (`start_conversation`, `get_my_conversations`, `mark_conversation_read`, `search_my_conversations`), temps réel sur `messages` |
+| `20261219000000_visits.sql` | Visites : `visits` (statuts pending → confirmed / reschedule_requested / rejected / cancelled / completed / no_show, contraintes d'exclusion contre les chevauchements), `visit_settings`, `visit_availability`, `visit_availability_exceptions`, `visit_status_history`, `visit_reviews` (évaluations privées), cartes de visite dans `messages` (`kind`, `visit_id`), fonctions `request_visit`, `visit_action`, `get_available_slots`, `get_my_visits`, `get_visit_location`, `save_visit_availability` |
 
 ### Vérifier les règles d'accès
 
@@ -148,3 +151,13 @@ Limites connues : 50 premiers résultats (pagination au Turn 11), pas de carte (
 - Imports avec l'alias `@/` depuis la racine : `import { Button } from '@/components/ui/button'`.
 - Ajouter un composant Reusables : `npx @react-native-reusables/cli@latest add <nom>`.
 - Avant chaque commit : `npm run typecheck`.
+
+## Recherche carte + liste (onglet Explorer)
+
+- Une seule source de résultats (`hooks/use-listing-search.ts`) alimente la liste et la carte : un filtre s'applique toujours aux deux.
+- Panneau déplaçable à 3 positions (`@gorhom/bottom-sheet`) : replié (carte), mi-hauteur (carte + liste), plein écran (liste).
+- Bulles de prix (`components/search/price-marker.tsx`), regroupées quand elles se chevauchent ; aperçu en carrousel synchronisé avec la caméra.
+- Recherche autour d'un lieu : géocodage de l'appareil (`expo-location`, gratuit, sans clé). Distances « à vol d'oiseau », calculées sur la position approximative publique.
+- Confidentialité : la position exacte est dans `listing_private_details` (lisible par le propriétaire seul). La base en déduit `approx_latitude/longitude` (décalage fixe de 150 à 300 m + arrondi) ; l'application ne peut pas écrire ces colonnes.
+- Build Android hors Expo Go : il faudra une clé Google Maps (`android.config.googleMaps.apiKey` dans `app.json`).
+

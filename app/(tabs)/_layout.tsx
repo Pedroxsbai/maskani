@@ -1,4 +1,5 @@
 
+import { AnimatedTabBar } from '@/components/animated-tab-bar';
 import { Tabs } from 'expo-router';
 import {
   CalendarCheckIcon,
@@ -6,36 +7,38 @@ import {
   HomeIcon,
   MessageCircleIcon,
   SearchIcon,
-  UserIcon,
   type LucideIcon,
 } from 'lucide-react-native';
-import type { ColorValue } from 'react-native';
+import { Easing, type ColorValue } from 'react-native';
+import { useReducedMotion } from 'react-native-reanimated';
 
-type TabIconProps = {
-  color: ColorValue;
-  size: number;
-};
+// Short cross-fade between tabs: tabs are peers, so they fade instead of sliding.
+const TAB_TRANSITION = {
+  animation: 'timing',
+  config: { duration: 180, easing: Easing.bezier(0.23, 1, 0.32, 1) },
+} as const;
 
 function renderTabIcon(IconComponent: LucideIcon) {
-  return ({ color, size }: TabIconProps) => (
+  return ({ color, size, focused }: { color: ColorValue; size: number; focused: boolean }) => (
     <IconComponent
       color={typeof color === 'string' ? color : undefined}
       size={size}
+      strokeWidth={focused ? 2.4 : 2}
     />
   );
 }
 
 export default function TabsLayout() {
-  return (
-    <Tabs screenOptions={{ headerShown: false }}>
-      <Tabs.Screen
-        name="explore"
-        options={{
-          title: 'Explorer',
-          tabBarIcon: renderTabIcon(SearchIcon),
-        }}
-      />
+  const reduced = useReducedMotion();
 
+  return (
+    <Tabs
+      tabBar={(props) => <AnimatedTabBar {...props} />}
+      screenOptions={{
+        headerShown: false,
+        animation: reduced ? 'none' : 'fade',
+        transitionSpec: TAB_TRANSITION,
+      }}>
       <Tabs.Screen
         name="my-listings"
         options={{
@@ -53,6 +56,14 @@ export default function TabsLayout() {
       />
 
       <Tabs.Screen
+        name="explore"
+        options={{
+          title: 'Explorer',
+          tabBarIcon: renderTabIcon(SearchIcon),
+        }}
+      />
+
+      <Tabs.Screen
         name="messages"
         options={{
           title: 'Messages',
@@ -65,14 +76,6 @@ export default function TabsLayout() {
         options={{
           title: 'Visites',
           tabBarIcon: renderTabIcon(CalendarCheckIcon),
-        }}
-      />
-
-      <Tabs.Screen
-        name="profile"
-        options={{
-          title: 'Profil',
-          tabBarIcon: renderTabIcon(UserIcon),
         }}
       />
     </Tabs>

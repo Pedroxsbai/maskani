@@ -34,7 +34,14 @@
           "backgroundColor": "#ffffff"
         }
       ],
-      "expo-status-bar"
+      "expo-status-bar",
+      "expo-image",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "MASKANI utilise votre position pour afficher les logements autour de vous et placer votre annonce sur la carte."
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true

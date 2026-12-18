@@ -1,10 +1,13 @@
 import { supabase } from '@/lib/supabase';
-import type { ListingStatus, PropertyType, PublicListing } from '@/types/listing';
+import { boundsAround, distanceKm, type Bounds, type LatLng } from '@/lib/geo';
+import type { Amenity, ListingStatus, PropertyType, PublicListing } from '@/types/listing';
 import type { PostgrestError } from '@supabase/supabase-js';
 
 const PHOTO_BUCKET = 'listing-photos';
 const MAX_PHOTOS = 8;
-const SEARCH_PAGE_SIZE = 50;
+const SEARCH_PAGE_SIZE = 20;
+/** Upper bound for map and proximity queries, which are not paginated. */
+const MAP_RESULTS_LIMIT = 300;
 
 type Result<T> = { ok: true; data: T } | { ok: false; message: string };
 
@@ -13,7 +16,11 @@ type StoredListingStatus = Extract<ListingStatus, 'draft' | 'published' | 'rente
 
 type ListingPhoto = { path: string; url: string };
 
-type OwnerListing = PublicListing & { photos: ListingPhoto[] };
+type OwnerListing = PublicListing & {
+  photos: ListingPhoto[];
+  /** Straight-line distance from the proximity point, when one is set. */
+  distanceKm?: number;
+};
 
 type ListingRow = {
   id: string;
@@ -31,6 +38,13 @@ type ListingRow = {
   bathrooms: number;
   floor: number | null;
   is_furnished: boolean;
+  available_from: string | null;
+  min_lease_months: number | null;
+  agency_fee: number | string | null;
+  charges_included: boolean | null;
+  amenities: Amenity[] | null;
+  approx_latitude: number | null;
+  approx_longitude: number | null;
   status: StoredListingStatus;
   created_at: string;
   updated_at: string;
@@ -40,7 +54,9 @@ type ListingRow = {
 const LISTING_COLUMNS = `
   id, owner_id, title, description, property_type, city, neighbourhood,
   monthly_rent, monthly_charges, deposit, surface_area, bedrooms, bathrooms,
-  floor, is_furnished, status, created_at, updated_at,
+  floor, is_furnished, available_from, min_lease_months, agency_fee,
+  charges_included, amenities, approx_latitude, approx_longitude,
+  status, created_at, updated_at,
   listing_photos (storage_path, display_order)
 `;
 
@@ -70,8 +86,9 @@ function toListing(row: ListingRow): OwnerListing {
     propertyType: row.property_type,
     city: row.city,
     neighbourhood: row.neighbourhood,
-    latitude: null,
-    longitude: null,
+    // Public position is the approximate one; the exact position stays private.
+    latitude: row.approx_latitude,
+    longitude: row.approx_longitude,
     monthlyRent: Number(row.monthly_rent),
     monthlyCharges: Number(row.monthly_charges),
     deposit: Number(row.deposit),
@@ -80,6 +97,11 @@ function toListing(row: ListingRow): OwnerListing {
     bathrooms: row.bathrooms,
     floor: row.floor,
     isFurnished: row.is_furnished,
+    availableFrom: row.available_from,
+    minLeaseMonths: row.min_lease_months,
+    agencyFee: row.agency_fee == null ? null : Number(row.agency_fee),
+    chargesIncluded: row.charges_included,
+    amenities: row.amenities ?? [],
     photoUrls: photos.map((photo) => photo.url),
     photos,
     status: row.status,
@@ -124,18 +146,24 @@ async function fetchMyListings(ownerId: string): Promise<Result<OwnerListing[]>>
   return { ok: true, data: (data as unknown as ListingRow[]).map(toListing) };
 }
 
-/** Exact address: readable by the owner only (RLS on listing_private_details). */
-async function fetchPrivateAddress(listingId: string): Promise<Result<string>> {
+type PrivateDetails = { exactAddress: string; location: LatLng | null };
+
+/** Exact address and position: readable by the owner only (RLS on listing_private_details). */
+async function fetchPrivateDetails(listingId: string): Promise<Result<PrivateDetails>> {
   const { data, error } = await supabase
     .from('listing_private_details')
-    .select('exact_address')
+    .select('exact_address, latitude, longitude')
     .eq('listing_id', listingId)
     .maybeSingle();
 
   if (error) {
     return { ok: false, message: toMessage(error) };
   }
-  return { ok: true, data: data?.exact_address ?? '' };
+  const location =
+    data?.latitude != null && data?.longitude != null
+      ? { latitude: Number(data.latitude), longitude: Number(data.longitude) }
+      : null;
+  return { ok: true, data: { exactAddress: data?.exact_address ?? '', location } };
 }
 
 type ListingInput = {
@@ -153,6 +181,13 @@ type ListingInput = {
   bathrooms: number;
   floor: number | null;
   isFurnished: boolean;
+  availableFrom: string | null;
+  minLeaseMonths: number | null;
+  agencyFee: number | null;
+  chargesIncluded: boolean | null;
+  amenities: Amenity[];
+  /** Exact position, stored privately. The public map shows an approximate one. */
+  location: LatLng | null;
 };
 
 /** A photo already stored for the listing, or a new one picked on the phone. */
@@ -184,6 +219,11 @@ function toRow(values: ListingInput) {
     bathrooms: values.bathrooms,
     floor: values.floor,
     is_furnished: values.isFurnished,
+    available_from: values.availableFrom,
+    min_lease_months: values.minLeaseMonths,
+    agency_fee: values.agencyFee,
+    charges_included: values.chargesIncluded,
+    amenities: values.amenities,
   };
 }
 
@@ -241,7 +281,12 @@ async function saveListing(input: SaveListingInput): Promise<Result<{ id: string
 
   const { error: addressError } = await supabase
     .from('listing_private_details')
-    .upsert({ listing_id: listingId, exact_address: values.exactAddress.trim() });
+    .upsert({
+      listing_id: listingId,
+      exact_address: values.exactAddress.trim(),
+      latitude: values.location?.latitude ?? null,
+      longitude: values.location?.longitude ?? null,
+    });
   if (addressError) {
     return { ok: false, message: toMessage(addressError) };
   }
@@ -326,49 +371,84 @@ type ListingFilters = {
   neighbourhood?: string;
   minRent?: number | null;
   maxRent?: number | null;
-  propertyType?: PropertyType | null;
+  propertyTypes?: PropertyType[];
   minBedrooms?: number | null;
+  minBathrooms?: number | null;
   minSurface?: number | null;
   furnished?: boolean | null;
+  /** Only homes free on or before this day (YYYY-MM-DD). */
+  moveInBy?: string | null;
+  /** Desired lease length: keeps homes whose minimum lease fits it. */
+  leaseMonths?: number | null;
+  amenities?: Amenity[];
+  chargesIncluded?: boolean | null;
+  maxDeposit?: number | null;
+  noAgencyFee?: boolean | null;
+  /** Visible map area ("Rechercher dans cette zone"). */
+  bounds?: Bounds | null;
+  /** Homes around a place, within radiusKm (straight line). */
+  near?: (LatLng & { radiusKm: number; label: string }) | null;
 };
 
-type ListingSort = 'recent' | 'price_asc' | 'price_desc' | 'surface_desc';
+type ListingSort = 'recent' | 'price_asc' | 'price_desc' | 'surface_desc' | 'distance';
+
+type SearchPage = { items: OwnerListing[]; total: number | null; hasMore: boolean };
 
 /** Escapes characters that have a meaning in PostgREST `ilike` / `or` filters. */
 function likePattern(value: string): string {
   return `%${value.trim().replace(/[\\%_]/g, (char) => `\\${char}`).replace(/[,()"]/g, ' ')}%`;
 }
 
-async function searchListings(filters: ListingFilters, sort: ListingSort): Promise<Result<OwnerListing[]>> {
-  let request = supabase.from('listings').select(LISTING_COLUMNS).eq('status', 'published');
+function today(): string {
+  const now = new Date();
+  const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
+  return local.toISOString().slice(0, 10);
+}
+
+/**
+ * Published listings matching the filters, for the list and the map alike.
+ * - Without `near`: paginated (`page` starts at 0), with the total count.
+ * - With `near`: everything in the circle (up to MAP_RESULTS_LIMIT), sorted by distance.
+ */
+async function searchListings(
+  filters: ListingFilters,
+  sort: ListingSort,
+  page = 0
+): Promise<Result<SearchPage>> {
+  let request = supabase.from('listings').select(LISTING_COLUMNS, { count: 'exact' }).eq('status', 'published');
 
   if (filters.query?.trim()) {
     const pattern = likePattern(filters.query);
-    request = request.or(`title.ilike.${pattern},city.ilike.${pattern},neighbourhood.ilike.${pattern}`);
+    request = request.or(
+      `title.ilike.${pattern},city.ilike.${pattern},neighbourhood.ilike.${pattern},description.ilike.${pattern}`
+    );
   }
-  if (filters.city?.trim()) {
-    request = request.ilike('city', likePattern(filters.city));
+  if (filters.city?.trim()) request = request.ilike('city', likePattern(filters.city));
+  if (filters.neighbourhood?.trim()) request = request.ilike('neighbourhood', likePattern(filters.neighbourhood));
+  if (filters.minRent != null) request = request.gte('monthly_rent', filters.minRent);
+  if (filters.maxRent != null) request = request.lte('monthly_rent', filters.maxRent);
+  if (filters.propertyTypes && filters.propertyTypes.length > 0) request = request.in('property_type', filters.propertyTypes);
+  if (filters.minBedrooms != null) request = request.gte('bedrooms', filters.minBedrooms);
+  if (filters.minBathrooms != null) request = request.gte('bathrooms', filters.minBathrooms);
+  if (filters.minSurface != null) request = request.gte('surface_area', filters.minSurface);
+  if (filters.furnished != null) request = request.eq('is_furnished', filters.furnished);
+  // Unknown availability (NULL) is excluded: we only keep what the owner confirmed.
+  if (filters.moveInBy) request = request.lte('available_from', filters.moveInBy);
+  if (filters.leaseMonths != null) {
+    request = request.or(`min_lease_months.is.null,min_lease_months.lte.${filters.leaseMonths}`);
   }
-  if (filters.neighbourhood?.trim()) {
-    request = request.ilike('neighbourhood', likePattern(filters.neighbourhood));
-  }
-  if (filters.minRent != null) {
-    request = request.gte('monthly_rent', filters.minRent);
-  }
-  if (filters.maxRent != null) {
-    request = request.lte('monthly_rent', filters.maxRent);
-  }
-  if (filters.propertyType) {
-    request = request.eq('property_type', filters.propertyType);
-  }
-  if (filters.minBedrooms != null) {
-    request = request.gte('bedrooms', filters.minBedrooms);
-  }
-  if (filters.minSurface != null) {
-    request = request.gte('surface_area', filters.minSurface);
-  }
-  if (filters.furnished != null) {
-    request = request.eq('is_furnished', filters.furnished);
+  if (filters.amenities && filters.amenities.length > 0) request = request.contains('amenities', filters.amenities);
+  if (filters.chargesIncluded) request = request.eq('charges_included', true);
+  if (filters.maxDeposit != null) request = request.lte('deposit', filters.maxDeposit);
+  if (filters.noAgencyFee) request = request.eq('agency_fee', 0);
+
+  const area = filters.near ? boundsAround(filters.near, filters.near.radiusKm) : filters.bounds;
+  if (area) {
+    request = request
+      .gte('approx_latitude', area.south)
+      .lte('approx_latitude', area.north)
+      .gte('approx_longitude', area.west)
+      .lte('approx_longitude', area.east);
   }
 
   switch (sort) {
@@ -385,11 +465,63 @@ async function searchListings(filters: ListingFilters, sort: ListingSort): Promi
       request = request.order('created_at', { ascending: false });
   }
 
-  const { data, error } = await request.range(0, SEARCH_PAGE_SIZE - 1);
+  if (filters.near) {
+    const near = filters.near;
+    const { data, error } = await request.range(0, MAP_RESULTS_LIMIT - 1);
+    if (error) return { ok: false, message: toMessage(error) };
+    let items = (data as unknown as ListingRow[])
+      .map(toListing)
+      .flatMap((listing) => {
+        if (listing.latitude == null || listing.longitude == null) return [];
+        const km = distanceKm(near, { latitude: listing.latitude, longitude: listing.longitude });
+        return km <= near.radiusKm ? [{ ...listing, distanceKm: km }] : [];
+      });
+    if (sort === 'distance') items = items.sort((a, b) => (a.distanceKm ?? 0) - (b.distanceKm ?? 0));
+    return { ok: true, data: { items, total: items.length, hasMore: false } };
+  }
+
+  const from = page * SEARCH_PAGE_SIZE;
+  const { data, error, count } = await request.range(from, from + SEARCH_PAGE_SIZE - 1);
   if (error) {
     return { ok: false, message: toMessage(error) };
   }
-  return { ok: true, data: (data as unknown as ListingRow[]).map(toListing) };
+  const items = (data as unknown as ListingRow[]).map(toListing);
+  const total = count ?? null;
+  return {
+    ok: true,
+    data: { items, total, hasMore: total != null ? from + items.length < total : items.length === SEARCH_PAGE_SIZE },
+  };
+}
+
+/** Distinct cities and neighbourhoods of published listings matching `text`, for search suggestions. */
+async function fetchPlaceSuggestions(text: string): Promise<Result<{ city: string; neighbourhood: string }[]>> {
+  const pattern = likePattern(text);
+  const { data, error } = await supabase
+    .from('listings')
+    .select('city, neighbourhood')
+    .eq('status', 'published')
+    .or(`city.ilike.${pattern},neighbourhood.ilike.${pattern}`)
+    .limit(60);
+  if (error) return { ok: false, message: toMessage(error) };
+  const seen = new Set<string>();
+  const places: { city: string; neighbourhood: string }[] = [];
+  for (const row of data ?? []) {
+    const key = `${row.city.toLowerCase()}|${row.neighbourhood.toLowerCase()}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      places.push({ city: row.city, neighbourhood: row.neighbourhood });
+    }
+  }
+  return { ok: true, data: places.slice(0, 8) };
+}
+
+/** Published listings by id, in the given order (favourites). */
+async function fetchListingsByIds(ids: string[]): Promise<Result<OwnerListing[]>> {
+  if (ids.length === 0) return { ok: true, data: [] };
+  const { data, error } = await supabase.from('listings').select(LISTING_COLUMNS).in('id', ids);
+  if (error) return { ok: false, message: toMessage(error) };
+  const byId = new Map((data as unknown as ListingRow[]).map((row) => [row.id, toListing(row)]));
+  return { ok: true, data: ids.flatMap((id) => byId.get(id) ?? []) };
 }
 
 /** One listing: published ones for everybody, any status for its owner (RLS). Never the exact address. */
@@ -406,8 +538,10 @@ export {
   deleteListing,
   fetchListing,
   fetchMyListings,
+  fetchListingsByIds,
   fetchOwnerAccess,
-  fetchPrivateAddress,
+  fetchPlaceSuggestions,
+  fetchPrivateDetails,
   saveListing,
   searchListings,
   setListingStatus,
@@ -419,6 +553,8 @@ export type {
   ListingSort,
   OwnerListing,
   PhotoInput,
+  PrivateDetails,
   Result,
+  SearchPage,
   StoredListingStatus,
 };

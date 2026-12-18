@@ -1,5 +1,6 @@
+import type { LatLng } from '@/lib/geo';
 import type { ListingInput, OwnerListing } from '@/lib/listings';
-import type { PropertyType } from '@/types/listing';
+import type { Amenity, PropertyType } from '@/types/listing';
 
 /** Raw text values of the listing form, as typed by the owner. */
 type ListingFormValues = {
@@ -17,6 +18,16 @@ type ListingFormValues = {
   bathrooms: string;
   floor: string;
   isFurnished: boolean;
+  /** YYYY-MM-DD, or '' when the owner does not say. */
+  availableFrom: string;
+  /** Months, or '' when unknown. */
+  minLeaseMonths: string;
+  /** DH, or '' when unknown (never treated as 0). */
+  agencyFee: string;
+  chargesIncluded: boolean | null;
+  amenities: Amenity[];
+  /** Exact position picked on the map; stays private. */
+  location: LatLng | null;
 };
 
 const EMPTY_LISTING_FORM: ListingFormValues = {
@@ -34,6 +45,12 @@ const EMPTY_LISTING_FORM: ListingFormValues = {
   bathrooms: '1',
   floor: '',
   isFurnished: false,
+  availableFrom: '',
+  minLeaseMonths: '',
+  agencyFee: '',
+  chargesIncluded: null,
+  amenities: [],
+  location: null,
 };
 
 /** Accepts "3 500", "3500,50" or "3500.50". */
@@ -90,6 +107,22 @@ function validateListingForm(form: ListingFormValues, photoCount: number, maxPho
     }
   }
 
+  let agencyFee: number | null = null;
+  if (form.agencyFee.trim() !== '') {
+    agencyFee = parseAmount(form.agencyFee);
+    if (!Number.isFinite(agencyFee) || agencyFee < 0) {
+      return fail("Frais d'agence invalides", "Les frais d'agence doivent être un montant positif ou 0.");
+    }
+  }
+
+  let minLeaseMonths: number | null = null;
+  if (form.minLeaseMonths.trim() !== '') {
+    minLeaseMonths = Number(form.minLeaseMonths.trim());
+    if (!Number.isInteger(minLeaseMonths) || minLeaseMonths < 1 || minLeaseMonths > 60) {
+      return fail('Durée minimale invalide', 'La durée minimale doit être un nombre de mois entre 1 et 60.');
+    }
+  }
+
   if (photoCount === 0) {
     return fail('Photos obligatoires', 'Ajoutez au moins une photo.');
   }
@@ -114,11 +147,17 @@ function validateListingForm(form: ListingFormValues, photoCount: number, maxPho
       bathrooms,
       floor,
       isFurnished: form.isFurnished,
+      availableFrom: form.availableFrom || null,
+      minLeaseMonths,
+      agencyFee,
+      chargesIncluded: form.chargesIncluded,
+      amenities: form.amenities,
+      location: form.location,
     },
   };
 }
 
-function listingToForm(listing: OwnerListing, exactAddress: string): ListingFormValues {
+function listingToForm(listing: OwnerListing, exactAddress: string, location: LatLng | null): ListingFormValues {
   return {
     title: listing.title,
     description: listing.description,
@@ -134,6 +173,12 @@ function listingToForm(listing: OwnerListing, exactAddress: string): ListingForm
     bathrooms: String(listing.bathrooms),
     floor: listing.floor == null ? '' : String(listing.floor),
     isFurnished: listing.isFurnished,
+    availableFrom: listing.availableFrom ?? '',
+    minLeaseMonths: listing.minLeaseMonths == null ? '' : String(listing.minLeaseMonths),
+    agencyFee: listing.agencyFee == null ? '' : String(listing.agencyFee),
+    chargesIncluded: listing.chargesIncluded,
+    amenities: listing.amenities,
+    location,
   };
 }
 
@@ -145,7 +190,55 @@ const PROPERTY_TYPE_LABELS: Record<PropertyType, string> = {
   apartment: 'Appartement',
   house: 'Maison',
   studio: 'Studio',
+  villa: 'Villa',
+  room: 'Chambre',
+  shared: 'Colocation',
 };
 
-export { EMPTY_LISTING_FORM, PROPERTY_TYPE_LABELS, formatPrice, listingToForm, parseAmount, validateListingForm };
+const AMENITY_LABELS: Record<Amenity, string> = {
+  wifi: 'Wi-Fi',
+  parking: 'Parking',
+  elevator: 'Ascenseur',
+  air_conditioning: 'Climatisation',
+  balcony: 'Balcon',
+  terrace: 'Terrasse',
+  equipped_kitchen: 'Cuisine équipée',
+  security: 'Sécurité',
+};
+
+function todayIso(): string {
+  const now = new Date();
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+}
+
+/** First day of the next `count` months, for availability choices. */
+function upcomingMonthStarts(count: number): { iso: string; label: string }[] {
+  const now = new Date();
+  return Array.from({ length: count }, (_, index) => {
+    const date = new Date(now.getFullYear(), now.getMonth() + index + 1, 1);
+    const iso = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-01`;
+    return { iso, label: date.toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' }) };
+  });
+}
+
+/** "Disponible immédiatement", "Disponible dès le 1 février", or null when unknown. */
+function formatAvailability(availableFrom: string | null): string | null {
+  if (!availableFrom) return null;
+  if (availableFrom <= todayIso()) return 'Disponible immédiatement';
+  const date = new Date(`${availableFrom}T00:00:00`);
+  return `Disponible dès le ${date.toLocaleDateString('fr-FR', { day: 'numeric', month: 'long' })}`;
+}
+
+export {
+  AMENITY_LABELS,
+  EMPTY_LISTING_FORM,
+  PROPERTY_TYPE_LABELS,
+  formatAvailability,
+  formatPrice,
+  listingToForm,
+  parseAmount,
+  todayIso,
+  upcomingMonthStarts,
+  validateListingForm,
+};
 export type { ListingFormValues };
